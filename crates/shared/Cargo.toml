@@ -1,0 +1,8 @@
+[package]
+name = "blaze-shared"
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-DJ-NCSA-1.0.0"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

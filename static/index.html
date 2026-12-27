@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blaze-rs - Instant Rust P2P File Transfer</title>
+  <meta name="description" content="Direct peer-to-peer file and text sharing in your browser, built in 100% Rust and WebAssembly. No accounts, no cloud storage.">
+  <meta name="theme-color" content="#0f0f11">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="app">
+    <div class="boot-shell">
+      <div class="boot-mark" aria-hidden="true"></div>
+      <p class="boot-label">Loading Rust WebAssembly module...</p>
+    </div>
+  </div>
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+  <script type="module">
+    import init from '/pkg/blaze_client.js';
+    init().catch((err) => {
+      const app = document.getElementById('app');
+      if (app) {
+        app.innerHTML = `<div class="boot-shell"><p class="boot-error">Failed to load WebAssembly runtime: ${String(err)}</p></div>`;
+      }
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,71 @@
+[package]
+name = "blaze-client"
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-DJ-NCSA-1.0.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+blaze-shared = { path = "../shared" }
+console_error_panic_hook = "0.1"
+js-sys = "0.3"
+qrcode = { version = "0.14", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wasm-bindgen = "=0.2.131"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "BinaryType",
+    "Blob",
+    "BlobPropertyBag",
+    "Clipboard",
+    "CloseEvent",
+    "CssStyleDeclaration",
+    "DataTransfer",
+    "Document",
+    "DomTokenList",
+    "DragEvent",
+    "Element",
+    "ErrorEvent",
+    "Event",
+    "EventTarget",
+    "File",
+    "FileList",
+    "History",
+    "HtmlAnchorElement",
+    "HtmlButtonElement",
+    "HtmlDialogElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlTextAreaElement",
+    "KeyboardEvent",
+    "Location",
+    "MessageEvent",
+    "MouseEvent",
+    "Navigator",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "RtcConfiguration",
+    "RtcDataChannel",
+    "RtcDataChannelEvent",
+    "RtcDataChannelInit",
+    "RtcDataChannelState",
+    "RtcDataChannelType",
+    "RtcIceCandidate",
+    "RtcIceCandidateInit",
+    "RtcIceConnectionState",
+    "RtcPeerConnection",
+    "RtcPeerConnectionIceEvent",
+    "RtcSdpType",
+    "RtcSessionDescription",
+    "RtcSessionDescriptionInit",
+    "Storage",
+    "Url",
+    "WebSocket",
+    "Window",
+    "console",
+] }
