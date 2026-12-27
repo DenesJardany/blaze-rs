@@ -496,7 +496,7 @@ fn render_workspace(m: &RenderModel<'_>, room: &str) -> String {
             "<div id=\"dropzone\" class=\"{drop_class}\">\
                <div class=\"dropzone-icon\">{}</div>\
                <div class=\"dropzone-title\">Drop files to send</div>\
-               <p class=\"dropzone-sub\">Target: <strong>{}</strong>. Files stream directly browser to browser in 32 KB chunks.</p>\
+               <p class=\"dropzone-sub\">Target: <strong>{}</strong>. Files stream directly browser to browser over WebRTC DataChannels.</p>\
                <div class=\"dropzone-actions\">\
                  <label for=\"file-picker\" class=\"btn btn--primary\">Choose Files</label>\
                  <input id=\"file-picker\" class=\"sr-only-input\" type=\"file\" multiple>\

@@ -7,9 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use blaze_shared::{
-    decode_p2p_chunk, encode_p2p_chunk, normalize_room_code, FileOffer, P2pControl, PeerInfo,
-};
+use blaze_shared::{normalize_room_code, FileOffer, P2pControl, PeerInfo};
 use js_sys::{Array, Date, Math, Object, Promise, Reflect, Uint8Array};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -27,8 +25,10 @@ use web_sys::{
     RtcSdpType, RtcSessionDescriptionInit, Url, WebSocket, Window,
 };
 
-const CHUNK_SIZE: u64 = 32 * 1024;
-const MAX_BUFFERED_AMOUNT: u32 = 512 * 1024;
+const CHUNK_SIZE: u64 = 60 * 1024;
+const READ_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
+const MAX_BUFFERED_AMOUNT: u32 = 8 * 1024 * 1024;
+const LOW_BUFFERED_AMOUNT: u32 = 2 * 1024 * 1024;
 const OFFER_BATCH_SIZE: usize = 4;
 const REANNOUNCE_MS: i32 = 16_000;
 const LS_NICK: &str = "blaze_rs_nick";
@@ -100,9 +100,10 @@ struct PeerRtc {
 
 struct IncomingBuffer {
     offer: FileOffer,
-    chunks: Vec<Option<Vec<u8>>>,
+    chunks: Vec<Option<Uint8Array>>,
     received_bytes: u64,
     started_ms: f64,
+    last_ui_ms: f64,
 }
 
 struct AppState {
@@ -934,6 +935,7 @@ fn remove_peer(app: &SharedApp, remote_id: &str, gen: u64) {
 
 fn wire_data_channel(app: &SharedApp, remote_id: &str, dc: RtcDataChannel, gen: u64) {
     dc.set_binary_type(RtcDataChannelType::Arraybuffer);
+    dc.set_buffered_amount_low_threshold(LOW_BUFFERED_AMOUNT);
 
     if let Some(peer) = app.borrow_mut().rtc_peers.get_mut(remote_id) {
         peer.dc = Some(dc.clone());
@@ -1027,10 +1029,33 @@ fn wire_data_channel(app: &SharedApp, remote_id: &str, dc: RtcDataChannel, gen: 
                         }
                     }
                 }
-            } else if data.is_instance_of::<js_sys::ArrayBuffer>() {
-                let bytes = Uint8Array::new(&data).to_vec();
-                if let Some((tid, seq, payload)) = decode_p2p_chunk(&bytes) {
-                    handle_incoming_chunk(&app_c, tid, seq, payload.to_vec());
+            } else if let Ok(ab) = data.dyn_into::<js_sys::ArrayBuffer>() {
+                let total_len = ab.byte_length();
+                if total_len >= 6 {
+                    let hdr_len = total_len.min(64);
+                    let mut hdr = [0u8; 64];
+                    Uint8Array::new_with_byte_offset_and_length(&ab, 0, hdr_len)
+                        .copy_to(&mut hdr[..hdr_len as usize]);
+                    let id_len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
+                    let payload_offset = 2 + id_len + 4;
+                    if payload_offset <= hdr_len as usize && payload_offset <= total_len as usize {
+                        if let Ok(tid) = std::str::from_utf8(&hdr[2..2 + id_len]) {
+                            let seq_start = 2 + id_len;
+                            let seq = u32::from_be_bytes([
+                                hdr[seq_start],
+                                hdr[seq_start + 1],
+                                hdr[seq_start + 2],
+                                hdr[seq_start + 3],
+                            ]);
+                            let payload_len = total_len - (payload_offset as u32);
+                            let view = Uint8Array::new_with_byte_offset_and_length(
+                                &ab,
+                                payload_offset as u32,
+                                payload_len,
+                            );
+                            handle_incoming_chunk(&app_c, tid, seq, view);
+                        }
+                    }
                 }
             }
         });
@@ -1077,13 +1102,15 @@ fn start_incoming_transfer(app: &SharedApp, from_name: String, offer: FileOffer)
         if s.incoming.contains_key(&tid) {
             return;
         }
+        let started = now_ms();
         s.incoming.insert(
             tid.clone(),
             IncomingBuffer {
                 offer: offer.clone(),
                 chunks: vec![None; total],
                 received_bytes: 0,
-                started_ms: now_ms(),
+                started_ms: started,
+                last_ui_ms: started,
             },
         );
         s.transfers.insert(
@@ -1104,14 +1131,14 @@ fn start_incoming_transfer(app: &SharedApp, from_name: String, offer: FileOffer)
     render(app);
 }
 
-fn handle_incoming_chunk(app: &SharedApp, transfer_id: &str, seq: u32, payload: Vec<u8>) {
+fn handle_incoming_chunk(app: &SharedApp, transfer_id: &str, seq: u32, payload: Uint8Array) {
     let updated_view = {
         let mut s = app.borrow_mut();
         let Some(buf) = s.incoming.get_mut(transfer_id) else {
             return;
         };
         let idx = seq as usize;
-        let len = payload.len() as u64;
+        let len = payload.byte_length() as u64;
         if idx < buf.chunks.len() {
             if buf.chunks[idx].is_none() {
                 buf.received_bytes += len;
@@ -1121,9 +1148,15 @@ fn handle_incoming_chunk(app: &SharedApp, transfer_id: &str, seq: u32, payload: 
             buf.chunks.push(Some(payload));
             buf.received_bytes += len;
         }
-        let elapsed_s = ((now_ms() - buf.started_ms) / 1000.0).max(0.05);
-        let speed = buf.received_bytes as f64 / elapsed_s;
+        let now = now_ms();
         let received = buf.received_bytes;
+        let done = received >= buf.offer.size;
+        if now - buf.last_ui_ms < 75.0 && !done {
+            return;
+        }
+        buf.last_ui_ms = now;
+        let elapsed_s = ((now - buf.started_ms) / 1000.0).max(0.05);
+        let speed = received as f64 / elapsed_s;
 
         if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
             tr.transferred = received.min(tr.size);
@@ -1163,8 +1196,7 @@ fn finish_incoming_transfer(app: &SharedApp, transfer_id: &str) {
         };
         let parts = Array::new();
         for chunk in buf.chunks.into_iter().flatten() {
-            let arr = Uint8Array::from(chunk.as_slice());
-            parts.push(&arr.buffer());
+            parts.push(&chunk);
         }
         let bag = BlobPropertyBag::new();
         if !buf.offer.mime.is_empty() {
@@ -1247,6 +1279,30 @@ fn send_files(app: &SharedApp, files: Vec<File>) {
     }
 }
 
+/// Event-driven WebRTC DataChannel backpressure wait using `onbufferedamountlow`.
+async fn wait_for_buffer_drain(dc: &RtcDataChannel) {
+    if dc.buffered_amount() <= MAX_BUFFERED_AMOUNT
+        || dc.ready_state() != RtcDataChannelState::Open
+    {
+        return;
+    }
+    let dc_c = dc.clone();
+    let promise = Promise::new(&mut |resolve, _| {
+        let resolve_cb = resolve.clone();
+        let dc_inner = dc_c.clone();
+        let cb = Closure::once(move || {
+            dc_inner.set_onbufferedamountlow(None);
+            let _ = resolve_cb.call0(&JsValue::NULL);
+        });
+        dc_c.set_onbufferedamountlow(Some(cb.as_ref().unchecked_ref()));
+        cb.forget();
+        // Safety timeout in case threshold was crossed before listener attached
+        let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 40);
+    });
+    let _ = JsFuture::from(promise).await;
+    dc.set_onbufferedamountlow(None);
+}
+
 fn start_outgoing_file(app: SharedApp, file: File, peer: PeerInfo) {
     let Some(dc) = open_dc_for_peer(&app, &peer.id) else {
         show_toast(
@@ -1255,6 +1311,8 @@ fn start_outgoing_file(app: SharedApp, file: File, peer: PeerInfo) {
         );
         return;
     };
+
+    dc.set_buffered_amount_low_threshold(LOW_BUFFERED_AMOUNT);
 
     let size = file.size().max(0.0) as u64;
     let total_chunks = if size == 0 {
@@ -1306,69 +1364,89 @@ fn start_outgoing_file(app: SharedApp, file: File, peer: PeerInfo) {
             }
         }
 
+        // Reuse one frame buffer across the whole file: [u16 id_len][id][u32 seq][payload]
+        let id_bytes = transfer_id.as_bytes();
+        let id_len = id_bytes.len().min(u16::MAX as usize);
+        let header_len = 2 + id_len + 4;
+        let mut frame = vec![0u8; header_len + CHUNK_SIZE as usize];
+        frame[0..2].copy_from_slice(&(id_len as u16).to_be_bytes());
+        frame[2..2 + id_len].copy_from_slice(&id_bytes[..id_len]);
+
         let mut offset: u64 = 0;
         let mut seq: u32 = 0;
         let mut last_ui_ms = started_ms;
 
         while offset < size {
-            if app.borrow().cancelled_outgoing.contains(&transfer_id) {
-                if let Ok(json) = serde_json::to_string(&P2pControl::Cancel {
-                    transfer_id: transfer_id.clone(),
-                }) {
-                    let _ = dc.send_with_str(&json);
-                }
-                {
-                    let mut s = app.borrow_mut();
-                    s.cancelled_outgoing.remove(&transfer_id);
-                    if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
-                        tr.status = TransferStatus::Cancelled;
-                    }
-                }
-                render(&app);
-                return;
-            }
-
-            let end = (offset + CHUNK_SIZE).min(size);
-            let Ok(slice) = file.slice_with_f64_and_f64(offset as f64, end as f64) else {
+            let block_end = (offset + READ_BLOCK_SIZE).min(size);
+            let Ok(slice) = file.slice_with_f64_and_f64(offset as f64, block_end as f64) else {
                 break;
             };
             let Ok(ab) = JsFuture::from(slice.array_buffer()).await else {
                 break;
             };
-            let chunk = Uint8Array::new(&ab).to_vec();
+            let block_u8 = Uint8Array::new(&ab);
+            let block_len = block_u8.byte_length() as usize;
+            let mut block_pos: usize = 0;
 
-            while dc.buffered_amount() > MAX_BUFFERED_AMOUNT
-                && dc.ready_state() == RtcDataChannelState::Open
-            {
-                sleep_ms(12).await;
-            }
-
-            let frame = encode_p2p_chunk(&transfer_id, seq, &chunk);
-            if dc.send_with_u8_array(&frame).is_err() {
-                show_toast("Direct P2P channel closed during transfer.", true);
-                return;
-            }
-
-            offset = end;
-            seq += 1;
-
-            let now = now_ms();
-            if now - last_ui_ms >= 60.0 || offset >= size {
-                last_ui_ms = now;
-                let elapsed_s = ((now - started_ms) / 1000.0).max(0.05);
-                let speed = offset as f64 / elapsed_s;
-                let view_opt = {
-                    let mut s = app.borrow_mut();
-                    if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
-                        tr.transferred = offset;
-                        tr.speed_bps = speed;
-                        Some(tr.clone())
-                    } else {
-                        None
+            while block_pos < block_len {
+                if app.borrow().cancelled_outgoing.contains(&transfer_id) {
+                    if let Ok(json) = serde_json::to_string(&P2pControl::Cancel {
+                        transfer_id: transfer_id.clone(),
+                    }) {
+                        let _ = dc.send_with_str(&json);
                     }
-                };
-                if let Some(v) = view_opt {
-                    update_transfer_dom(&v);
+                    {
+                        let mut s = app.borrow_mut();
+                        s.cancelled_outgoing.remove(&transfer_id);
+                        if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
+                            tr.status = TransferStatus::Cancelled;
+                        }
+                    }
+                    render(&app);
+                    return;
+                }
+
+                if dc.buffered_amount() > MAX_BUFFERED_AMOUNT {
+                    wait_for_buffer_drain(&dc).await;
+                    if dc.ready_state() != RtcDataChannelState::Open {
+                        show_toast("Direct P2P channel closed during transfer.", true);
+                        return;
+                    }
+                }
+
+                let chunk_len = (block_len - block_pos).min(CHUNK_SIZE as usize);
+                frame[2 + id_len..header_len].copy_from_slice(&seq.to_be_bytes());
+                block_u8
+                    .subarray(block_pos as u32, (block_pos + chunk_len) as u32)
+                    .copy_to(&mut frame[header_len..header_len + chunk_len]);
+
+                if dc.send_with_u8_array(&frame[..header_len + chunk_len]).is_err() {
+                    show_toast("Direct P2P channel closed during transfer.", true);
+                    return;
+                }
+
+                block_pos += chunk_len;
+                offset += chunk_len as u64;
+                seq += 1;
+
+                let now = now_ms();
+                if now - last_ui_ms >= 75.0 || offset >= size {
+                    last_ui_ms = now;
+                    let elapsed_s = ((now - started_ms) / 1000.0).max(0.05);
+                    let speed = offset as f64 / elapsed_s;
+                    let view_opt = {
+                        let mut s = app.borrow_mut();
+                        if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
+                            tr.transferred = offset;
+                            tr.speed_bps = speed;
+                            Some(tr.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(v) = view_opt {
+                        update_transfer_dom(&v);
+                    }
                 }
             }
         }
