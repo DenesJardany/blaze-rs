@@ -1820,7 +1820,7 @@ pub fn start() {
         selected_target: None,
         share_tab: ShareTab::Files,
         drag_active: false,
-        auto_download: true,
+        auto_download: false,
         transfers: Vec::new(),
         incoming: HashMap::new(),
         cancelled_outgoing: HashSet::new(),
