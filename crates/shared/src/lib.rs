@@ -6,7 +6,6 @@ pub struct PeerInfo {
     pub id: String,
     pub name: String,
     pub device: String,
-    pub joined_at_ms: u64,
 }
 
 /// Metadata describing an outgoing or incoming file transfer.
@@ -19,126 +18,16 @@ pub struct FileOffer {
     pub total_chunks: u32,
 }
 
-/// Messages sent from a browser WASM client to the Rust signaling server.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ClientMsg {
-    Join {
-        room: String,
-        name: String,
-        device: String,
-    },
-    Rename {
-        name: String,
-    },
-    /// WebRTC SDP offer/answer forwarded directly to target peer.
-    RtcSignal {
-        to: String,
-        sdp_type: String,
-        sdp: String,
-    },
-    /// WebRTC ICE candidate forwarded directly to target peer.
-    RtcIce {
-        to: String,
-        candidate: String,
-        sdp_mid: Option<String>,
-        sdp_m_line_index: Option<u16>,
-    },
-    /// Instant text/link share (broadcast when `to` is None, or direct to one peer).
-    TextShare {
-        to: Option<String>,
-        id: String,
-        text: String,
-    },
-    /// Fallback relay: announce a file transfer when P2P channel is unavailable.
-    RelayOffer {
-        to: Option<String>,
-        offer: FileOffer,
-    },
-    /// Fallback relay: base64-encoded chunk relayed in memory only (never stored).
-    RelayChunk {
-        to: Option<String>,
-        transfer_id: String,
-        seq: u32,
-        data_b64: String,
-    },
-    /// Fallback relay: mark file transfer complete or cancelled.
-    RelayDone {
-        to: Option<String>,
-        transfer_id: String,
-        cancelled: bool,
-    },
-    Ping {
-        ts: u64,
-    },
-}
-
-/// Messages sent from the Rust signaling server to a browser WASM client.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ServerMsg {
-    Welcome {
-        peer_id: String,
-        room: String,
-        peers: Vec<PeerInfo>,
-    },
-    PeerJoined {
-        peer: PeerInfo,
-    },
-    PeerLeft {
-        peer_id: String,
-    },
-    PeerRenamed {
-        peer_id: String,
-        name: String,
-    },
-    RtcSignal {
-        from: String,
-        sdp_type: String,
-        sdp: String,
-    },
-    RtcIce {
-        from: String,
-        candidate: String,
-        sdp_mid: Option<String>,
-        sdp_m_line_index: Option<u16>,
-    },
-    TextShare {
-        from: String,
-        from_name: String,
-        id: String,
-        text: String,
-    },
-    RelayOffer {
-        from: String,
-        from_name: String,
-        offer: FileOffer,
-    },
-    RelayChunk {
-        from: String,
-        transfer_id: String,
-        seq: u32,
-        data_b64: String,
-    },
-    RelayDone {
-        from: String,
-        transfer_id: String,
-        cancelled: bool,
-    },
-    Pong {
-        ts: u64,
-    },
-    Error {
-        message: String,
-    },
-}
-
 /// Control messages carried directly over a WebRTC DataChannel (JSON text frames).
-/// Binary frames on the DataChannel carry raw `[16-byte transfer_id prefix?]` or
-/// `[u16 id_len][id utf8 bytes][u32 seq][raw payload bytes]` for zero-overhead P2P streaming.
+/// Binary frames on the DataChannel carry raw chunk payloads for zero-overhead P2P streaming.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum P2pControl {
+    Hello {
+        peer_id: String,
+        name: String,
+        device: String,
+    },
     Offer {
         offer: FileOffer,
     },

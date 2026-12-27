@@ -7,17 +7,62 @@ cargo build -p blaze-client --target wasm32-unknown-unknown --release
 echo "==> Running wasm-bindgen..."
 mkdir -p dist/pkg
 wasm-bindgen \
-  --target web \
+  --target no-modules \
   --no-typescript \
   --out-dir dist/pkg \
   target/wasm32-unknown-unknown/release/blaze_client.wasm
 
-cp static/index.html dist/index.html
-cp static/styles.css dist/styles.css
+echo "==> Bundling standalone index.html..."
+python3 - <<'PY'
+import base64, pathlib
 
-echo "==> Building Rust Axum server..."
-cargo build -p blaze-server --release
+css = pathlib.Path("static/styles.css").read_text(encoding="utf-8")
+js = pathlib.Path("dist/pkg/blaze_client.js").read_text(encoding="utf-8").replace("</script>", "<\\/script>")
+wasm_b64 = base64.b64encode(pathlib.Path("dist/pkg/blaze_client_bg.wasm").read_bytes()).decode("ascii")
 
-echo ""
-echo "Build complete. Run with:"
-echo "  ./target/release/blaze-rs"
+html = f"""<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>blaze-rs - Instant Rust P2P File Transfer</title>
+  <meta name="description" content="Direct peer-to-peer file and text sharing in your browser, built in 100% Rust and WebAssembly. Serverless WebRTC, no accounts, no cloud storage.">
+  <meta name="theme-color" content="#0f0f11">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <style>
+{css}
+  </style>
+</head>
+<body>
+  <div id="app">
+    <div class="boot-shell">
+      <div class="boot-mark" aria-hidden="true"></div>
+      <p class="boot-label">Loading Rust WebAssembly module...</p>
+    </div>
+  </div>
+  <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+  <script>
+{js}
+  </script>
+  <script>
+    (function () {{
+      const b64 = "{wasm_b64}";
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      wasm_bindgen({{ module_or_path: bytes }}).catch(function (err) {{
+        const app = document.getElementById("app");
+        if (app) {{
+          app.innerHTML = '<div class="boot-shell"><p class="boot-error">Failed to start Rust WebAssembly: ' + String(err) + '</p></div>';
+        }}
+      }});
+    }})();
+  </script>
+</body>
+</html>
+"""
+pathlib.Path("index.html").write_text(html, encoding="utf-8")
+print(f"Build complete: index.html ({len(html)/1024:.1f} KB)")
+PY

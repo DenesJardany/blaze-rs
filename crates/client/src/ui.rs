@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use blaze_shared::PeerInfo;
 
 use crate::qr::render_qr_svg;
@@ -17,22 +15,9 @@ pub enum ShareTab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PeerLinkState {
-    DirectP2p,
-    Connecting,
-    WsRelay,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TransferDir {
     Outgoing,
     Incoming,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TransferTransport {
-    DirectP2p,
-    WsRelay,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,7 +35,6 @@ pub struct TransferView {
     pub transferred: u64,
     pub peer_name: String,
     pub dir: TransferDir,
-    pub transport: TransferTransport,
     pub status: TransferStatus,
     pub speed_bps: f64,
     pub blob_url: Option<String>,
@@ -62,7 +46,6 @@ pub struct TextSnippet {
     pub from_name: String,
     pub is_self: bool,
     pub text: String,
-    pub via_p2p: bool,
 }
 
 pub struct RenderModel<'a> {
@@ -72,11 +55,11 @@ pub struct RenderModel<'a> {
     pub form_error: Option<&'a str>,
     pub recent_rooms: &'a [String],
     pub active_room: Option<&'a str>,
-    pub my_peer_id: Option<&'a str>,
-    pub ws_connected: bool,
-    pub ws_error: Option<&'a str>,
+    pub my_peer_id: &'a str,
+    pub trackers_connected: usize,
+    pub trackers_total: usize,
+    pub tracker_error: Option<&'a str>,
     pub peers: &'a [PeerInfo],
-    pub peer_states: &'a HashMap<String, PeerLinkState>,
     pub selected_target: Option<&'a str>,
     pub share_tab: ShareTab,
     pub drag_active: bool,
@@ -84,7 +67,6 @@ pub struct RenderModel<'a> {
     pub transfers: &'a [TransferView],
     pub snippets: &'a [TextSnippet],
     pub share_url: &'a str,
-    pub lan_url: Option<&'a str>,
 }
 
 pub fn escape_html(input: &str) -> String {
@@ -140,10 +122,6 @@ pub fn transfer_meta_html(t: &TransferView) -> String {
     } else {
         ((t.transferred as f64 / t.size as f64) * 100.0).clamp(0.0, 100.0) as u32
     };
-    let transport_label = match t.transport {
-        TransferTransport::DirectP2p => "Direct P2P",
-        TransferTransport::WsRelay => "WS Relay",
-    };
     let dir_prefix = match t.dir {
         TransferDir::Outgoing => "To",
         TransferDir::Incoming => "From",
@@ -157,7 +135,7 @@ pub fn transfer_meta_html(t: &TransferView) -> String {
         TransferStatus::Cancelled => String::from("<span>Cancelled</span>"),
     };
     format!(
-        "<span class=\"mono\">{}</span><span>{dir_prefix} {}</span><span>{transport_label}</span>{state_part}",
+        "<span class=\"mono\">{}</span><span>{dir_prefix} {}</span><span>Direct P2P</span>{state_part}",
         format_bytes(t.size),
         escape_html(&t.peer_name),
     )
@@ -261,19 +239,18 @@ pub fn render_app(m: &RenderModel<'_>) -> String {
     };
 
     let room_header_controls = if let Some(room) = m.active_room {
-        let p2p_count = m
-            .peer_states
-            .values()
-            .filter(|s| **s == PeerLinkState::DirectP2p)
-            .count();
-        let conn_pill = if !m.ws_connected {
-            "<span class=\"status-pill status-pill--danger\"><span class=\"status-dot\"></span>Disconnected</span>".to_string()
-        } else if p2p_count > 0 {
+        let p2p_count = m.peers.len();
+        let conn_pill = if p2p_count > 0 {
             format!(
                 "<span class=\"status-pill status-pill--success\"><span class=\"status-dot\"></span>Direct P2P ({p2p_count})</span>"
             )
+        } else if m.trackers_connected > 0 {
+            format!(
+                "<span class=\"status-pill status-pill--info\"><span class=\"status-dot\"></span>Swarm Live ({}/{})</span>",
+                m.trackers_connected, m.trackers_total
+            )
         } else {
-            "<span class=\"status-pill status-pill--info\"><span class=\"status-dot\"></span>Room Live</span>".to_string()
+            "<span class=\"status-pill status-pill--warning\"><span class=\"status-dot\"></span>Connecting</span>".to_string()
         };
 
         format!(
@@ -291,7 +268,7 @@ pub fn render_app(m: &RenderModel<'_>) -> String {
         String::new()
     };
 
-    let error_banner = if let Some(err) = m.ws_error {
+    let error_banner = if let Some(err) = m.tracker_error {
         format!(
             "<div class=\"banner\" role=\"alert\">\
                <div class=\"banner-text\">{}<span>{}</span></div>\
@@ -312,18 +289,13 @@ pub fn render_app(m: &RenderModel<'_>) -> String {
 
     let qr_dialog = if let Some(room) = m.active_room {
         let qr_svg = render_qr_svg(m.share_url);
-        let lan_hint = if m.lan_url.is_some() {
-            "<p class=\"panel-subtitle\">Scan with a phone or tablet on the same Wi-Fi to join directly.</p>"
-        } else {
-            "<p class=\"panel-subtitle\">Scan this code or copy the room link to connect another device.</p>"
-        };
         format!(
             "<dialog id=\"qr-dialog\" class=\"qr-dialog\" aria-labelledby=\"qr-dialog-title\">\
                <div class=\"qr-dialog-inner\">\
                  <div class=\"panel-header\" style=\"margin-bottom:0\">\
                    <div>\
                      <h2 id=\"qr-dialog-title\" class=\"panel-title\">Invite to {}</h2>\
-                     {lan_hint}\
+                     <p class=\"panel-subtitle\">Scan with any phone or open this link in another browser to connect directly.</p>\
                    </div>\
                    <button type=\"button\" class=\"btn btn--ghost btn--icon\" data-action=\"close-qr\" aria-label=\"Close dialog\">{}</button>\
                  </div>\
@@ -348,7 +320,7 @@ pub fn render_app(m: &RenderModel<'_>) -> String {
         "<div class=\"app-shell\">\
            <header class=\"topbar\">\
              <div class=\"topbar-inner\">\
-               <a class=\"brand\" href=\"/\" data-action=\"go-home\">\
+               <a class=\"brand\" href=\"#\" data-action=\"go-home\">\
                  <span class=\"brand-mark\">{}</span>\
                  <span>blaze-rs</span>\
                  <span class=\"brand-tag\">RUST + WASM</span>\
@@ -365,7 +337,7 @@ pub fn render_app(m: &RenderModel<'_>) -> String {
            </main>\
            <footer class=\"app-footer\">\
              <div class=\"footer-inner\">\
-               <span>blaze-rs: direct WebRTC P2P file transfer in 100% Rust. Zero cloud storage.</span>\
+               <span>blaze-rs: serverless WebRTC P2P file transfer in 100% Rust WebAssembly. Zero cloud storage.</span>\
                <span>Licensed under <a href=\"https://github.com/DenesJardany/license/blob/v1.0.0/LICENSE\" target=\"_blank\" rel=\"noopener\">DJ-NCSA v1.0.0</a></span>\
              </div>\
            </footer>\
@@ -405,21 +377,21 @@ fn render_lobby(m: &RenderModel<'_>) -> String {
     format!(
         "<section class=\"lobby-grid\">\
            <div>\
-             <div class=\"hero-eyebrow\">100% Rust WebAssembly + Axum</div>\
+             <div class=\"hero-eyebrow\">100% Rust WebAssembly / Serverless P2P</div>\
              <h1 class=\"hero-title\">Drop files between devices at <span class=\"hero-title-accent\">wire speed</span>.</h1>\
-             <p class=\"hero-sub\">Join a shared room from any browser and stream files or links straight device to device over WebRTC DataChannels, with instant in-memory WebSocket relay fallback. No accounts, no uploads, no traces left behind.</p>\
+             <p class=\"hero-sub\">Join a shared room from any browser and stream files or links straight device to device over encrypted WebRTC DataChannels. No backend server, no accounts, no cloud uploads.</p>\
              <div class=\"spec-list\">\
-               <div class=\"spec-item\"><div class=\"spec-k\">Transport</div><div class=\"spec-v\">WebRTC P2P + WS Relay</div></div>\
-               <div class=\"spec-item\"><div class=\"spec-k\">Storage</div><div class=\"spec-v\">Zero disk persistence</div></div>\
-               <div class=\"spec-item\"><div class=\"spec-k\">Frontend</div><div class=\"spec-v\">Rust compiled to WASM</div></div>\
-               <div class=\"spec-item\"><div class=\"spec-k\">Rooms</div><div class=\"spec-v\">Ephemeral, QR joinable</div></div>\
+               <div class=\"spec-item\"><div class=\"spec-k\">Transport</div><div class=\"spec-v\">Direct WebRTC DataChannel</div></div>\
+               <div class=\"spec-item\"><div class=\"spec-k\">Discovery</div><div class=\"spec-v\">Public WebTorrent trackers</div></div>\
+               <div class=\"spec-item\"><div class=\"spec-k\">Runtime</div><div class=\"spec-v\">100% Rust compiled to WASM</div></div>\
+               <div class=\"spec-item\"><div class=\"spec-k\">Storage</div><div class=\"spec-v\">Zero server, zero cloud</div></div>\
              </div>\
            </div>\
            <div class=\"panel\">\
              <div class=\"panel-header\">\
                <div>\
                  <h2 class=\"panel-title\">Enter a room</h2>\
-                 <p class=\"panel-subtitle\">Share the same room code across your devices to connect.</p>\
+                 <p class=\"panel-subtitle\">Use the same room code on any two devices to pair directly.</p>\
                </div>\
              </div>\
              <form id=\"join-form\" class=\"form-stack\" novalidate>\
@@ -465,16 +437,16 @@ fn render_workspace(m: &RenderModel<'_>, room: &str) -> String {
         format!(
             "<div class=\"empty-peers\">\
                <p class=\"empty-peers-title\">Waiting for another device</p>\
-               <p class=\"empty-peers-desc\">Open this room on a second device, or launch a second tab to test P2P transfer locally.</p>\
+               <p class=\"empty-peers-desc\">Open this room on a phone, another computer, or a second tab to establish a direct WebRTC link.</p>\
                <div class=\"chip-row\">\
                  <button type=\"button\" class=\"btn btn--primary btn--sm\" data-action=\"copy-link\">{}<span>Copy Link</span></button>\
                  <button type=\"button\" class=\"btn btn--secondary btn--sm\" data-action=\"open-qr\">{}<span>Show QR</span></button>\
-                 <a class=\"btn btn--ghost btn--sm\" href=\"/?room={}\" target=\"_blank\" rel=\"noopener\">{}<span>New Tab</span></a>\
+                 <a class=\"btn btn--ghost btn--sm\" href=\"{}\" target=\"_blank\" rel=\"noopener\">{}<span>New Tab</span></a>\
                </div>\
              </div>",
             ic_copy(),
             ic_qr(),
-            escape_html(room),
+            escape_html(m.share_url),
             ic_external(),
         )
     } else {
@@ -493,29 +465,13 @@ fn render_workspace(m: &RenderModel<'_>, room: &str) -> String {
         for peer in m.peers {
             let selected = m.selected_target == Some(peer.id.as_str());
             let pressed = if selected { "true" } else { "false" };
-            let link_state = m
-                .peer_states
-                .get(&peer.id)
-                .copied()
-                .unwrap_or(PeerLinkState::Connecting);
-            let badge = match link_state {
-                PeerLinkState::DirectP2p => {
-                    "<span class=\"status-pill status-pill--success\"><span class=\"status-dot\"></span>P2P</span>"
-                }
-                PeerLinkState::Connecting => {
-                    "<span class=\"status-pill status-pill--warning\"><span class=\"status-dot\"></span>Linking</span>"
-                }
-                PeerLinkState::WsRelay => {
-                    "<span class=\"status-pill status-pill--info\"><span class=\"status-dot\"></span>Relay</span>"
-                }
-            };
             items.push_str(&format!(
                 "<button type=\"button\" class=\"peer-btn\" data-action=\"select-target\" data-peer=\"{}\" aria-pressed=\"{pressed}\">\
                    <span class=\"peer-info\">\
                      <span class=\"peer-name\">{}</span>\
                      <span class=\"peer-sub\">{}</span>\
                    </span>\
-                   {badge}\
+                   <span class=\"status-pill status-pill--success\"><span class=\"status-dot\"></span>P2P</span>\
                  </button>",
                 escape_html(&peer.id),
                 escape_html(&peer.name),
@@ -540,7 +496,7 @@ fn render_workspace(m: &RenderModel<'_>, room: &str) -> String {
             "<div id=\"dropzone\" class=\"{drop_class}\">\
                <div class=\"dropzone-icon\">{}</div>\
                <div class=\"dropzone-title\">Drop files to send</div>\
-               <p class=\"dropzone-sub\">Target: <strong>{}</strong>. Files stream directly in 32 KB chunks without touching disk on the server.</p>\
+               <p class=\"dropzone-sub\">Target: <strong>{}</strong>. Files stream directly browser to browser in 32 KB chunks.</p>\
                <div class=\"dropzone-actions\">\
                  <label for=\"file-picker\" class=\"btn btn--primary\">Choose Files</label>\
                  <input id=\"file-picker\" class=\"sr-only-input\" type=\"file\" multiple>\
@@ -556,7 +512,7 @@ fn render_workspace(m: &RenderModel<'_>, room: &str) -> String {
                  <textarea id=\"text-share-input\" class=\"textarea\" maxlength=\"8000\" placeholder=\"Paste a link, code snippet, or note...\"></textarea>\
                </div>\
                <div class=\"text-composer-bar\">\
-                 <span class=\"field-hint\">Delivered over WebRTC P2P when connected, or WebSocket relay.</span>\
+                 <span class=\"field-hint\">Sent directly over encrypted WebRTC DataChannels.</span>\
                  <button type=\"submit\" class=\"btn btn--primary\" {send_disabled}>{}<span>Send Text</span></button>\
                </div>\
              </form>",
@@ -651,11 +607,10 @@ fn render_workspace(m: &RenderModel<'_>, room: &str) -> String {
             .snippets
             .iter()
             .map(|s| {
-                let via = if s.via_p2p { "Direct P2P" } else { "WS Relay" };
                 let who = if s.is_self {
-                    format!("You ({via})")
+                    String::from("You (Direct P2P)")
                 } else {
-                    format!("{} ({via})", escape_html(&s.from_name))
+                    format!("{} (Direct P2P)", escape_html(&s.from_name))
                 };
                 format!(
                     "<div class=\"snippet-item\">\
@@ -676,7 +631,7 @@ fn render_workspace(m: &RenderModel<'_>, room: &str) -> String {
                <div class=\"panel-header\">\
                  <div>\
                    <h2 class=\"panel-title\">Shared text</h2>\
-                   <p class=\"panel-subtitle\">Ephemeral notes and links sent in this room.</p>\
+                   <p class=\"panel-subtitle\">Ephemeral notes and links sent directly between peers.</p>\
                  </div>\
                </div>\
                <div class=\"snippet-list\">{items}</div>\
@@ -686,8 +641,9 @@ fn render_workspace(m: &RenderModel<'_>, room: &str) -> String {
 
     let my_id_short = m
         .my_peer_id
-        .map(|s| &s[..s.len().min(6)])
-        .unwrap_or("...");
+        .strip_prefix("-BR0100-")
+        .unwrap_or(m.my_peer_id);
+    let my_id_short = &my_id_short[..my_id_short.len().min(6)];
 
     format!(
         "<section class=\"workspace-grid\">\
