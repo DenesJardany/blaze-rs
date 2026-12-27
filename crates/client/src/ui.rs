@@ -465,13 +465,18 @@ fn render_workspace(m: &RenderModel<'_>, room: &str) -> String {
         for peer in m.peers {
             let selected = m.selected_target == Some(peer.id.as_str());
             let pressed = if selected { "true" } else { "false" };
+            let lane_badge = if peer.lanes > 1 {
+                format!("{}x P2P", peer.lanes)
+            } else {
+                String::from("P2P")
+            };
             items.push_str(&format!(
                 "<button type=\"button\" class=\"peer-btn\" data-action=\"select-target\" data-peer=\"{}\" aria-pressed=\"{pressed}\">\
                    <span class=\"peer-info\">\
                      <span class=\"peer-name\">{}</span>\
                      <span class=\"peer-sub\">{}</span>\
                    </span>\
-                   <span class=\"status-pill status-pill--success\"><span class=\"status-dot\"></span>P2P</span>\
+                   <span class=\"status-pill status-pill--success\"><span class=\"status-dot\"></span>{lane_badge}</span>\
                  </button>",
                 escape_html(&peer.id),
                 escape_html(&peer.name),

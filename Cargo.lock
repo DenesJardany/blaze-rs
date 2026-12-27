@@ -9,6 +9,7 @@ dependencies = [
  "blaze-shared",
  "console_error_panic_hook",
  "js-sys",
+ "lz4_flex",
  "qrcode",
  "serde",
  "serde_json",
@@ -142,6 +143,12 @@ name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
 
 [[package]]
 name = "memchr"

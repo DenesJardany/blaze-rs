@@ -16,19 +16,25 @@ use ui::{
     TextSnippet, Theme, TransferDir, TransferStatus, TransferView,
 };
 use wasm_bindgen::{prelude::*, JsCast};
-use wasm_bindgen_futures::{spawn_local, JsFuture};
+use wasm_bindgen_futures::{future_to_promise, spawn_local, JsFuture};
 use web_sys::{
     BinaryType, Blob, BlobPropertyBag, CloseEvent, Document, DragEvent, Element, Event, File,
     HtmlAnchorElement, HtmlDialogElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement,
-    MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelEvent, RtcDataChannelState,
-    RtcDataChannelType, RtcIceConnectionState, RtcIceGatheringState, RtcPeerConnection,
-    RtcSdpType, RtcSessionDescriptionInit, Url, WebSocket, Window,
+    MessageEvent, RtcConfiguration, RtcDataChannel, RtcDataChannelEvent, RtcDataChannelInit,
+    RtcDataChannelState, RtcDataChannelType, RtcIceConnectionState, RtcIceGatheringState,
+    RtcPeerConnection, RtcSdpType, RtcSessionDescriptionInit, Url, WebSocket, Window,
 };
 
-const CHUNK_SIZE: u64 = 60 * 1024;
-const READ_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
-const MAX_BUFFERED_AMOUNT: u32 = 8 * 1024 * 1024;
-const LOW_BUFFERED_AMOUNT: u32 = 2 * 1024 * 1024;
+// Turbo multi-lane WebRTC constants (empirically tuned for max throughput)
+const CHUNK_SIZE: u64 = 240 * 1024;
+const READ_BLOCK_SIZE: u64 = CHUNK_SIZE * 64; // Exact multiple of CHUNK_SIZE (~15 MB slabs)
+const HIGH_WATER_PER_LANE: u32 = 2 * 1024 * 1024;
+const LOW_WATER_PER_LANE: u32 = 512 * 1024;
+const EXTRA_LANES: u8 = 5; // 1 primary + 5 extra = 6 parallel DTLS+SCTP PeerConnections per peer
+
+const FLAG_RAW: u8 = 0x00;
+const FLAG_LZ4: u8 = 0x01;
+
 const OFFER_BATCH_SIZE: usize = 4;
 const REANNOUNCE_MS: i32 = 16_000;
 const LS_NICK: &str = "blaze_rs_nick";
@@ -90,18 +96,24 @@ struct TrackerIncoming {
 
 struct PendingOffer {
     pc: RtcPeerConnection,
-    dc: RtcDataChannel,
+    control_dc: RtcDataChannel,
+    lane0_dc: RtcDataChannel,
 }
 
 struct PeerRtc {
     pc: RtcPeerConnection,
-    dc: Option<RtcDataChannel>,
+    control_dc: Option<RtcDataChannel>,
+    extra_pcs: HashMap<u8, RtcPeerConnection>,
+    data_lanes: HashMap<u8, RtcDataChannel>,
+    lanes_initiated: bool,
 }
 
 struct IncomingBuffer {
     offer: FileOffer,
     chunks: Vec<Option<Uint8Array>>,
+    received_chunks: u32,
     received_bytes: u64,
+    sender_done: bool,
     started_ms: f64,
     last_ui_ms: f64,
 }
@@ -164,7 +176,6 @@ fn random_ascii_id(prefix: &str, total_len: usize) -> String {
     out
 }
 
-/// Deterministic 20-byte ASCII info_hash derived from room code via SHA-1.
 fn room_info_hash(room: &str) -> String {
     let mut hasher = Sha1::new();
     hasher.update(b"blaze-rs-room-v1:");
@@ -175,6 +186,15 @@ fn room_info_hash(room: &str) -> String {
         hex.push_str(&format!("{b:02x}"));
     }
     hex
+}
+
+fn is_already_compressed(filename: &str) -> bool {
+    let lower = filename.to_lowercase();
+    const EXTS: [&str; 22] = [
+        ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".zst", ".mp4", ".mkv", ".webm",
+        ".mov", ".mp3", ".aac", ".ogg", ".flac", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".pdf",
+    ];
+    EXTS.iter().any(|e| lower.ends_with(e))
 }
 
 fn detect_device() -> String {
@@ -381,7 +401,6 @@ fn render(app: &SharedApp) {
     }
 }
 
-/// Fast targeted DOM update for active transfer progress (avoids full re-render on every 32KB chunk).
 fn update_transfer_dom(t: &TransferView) {
     let doc = document();
     let pct = if t.size == 0 {
@@ -408,20 +427,31 @@ fn record_recent_room(state: &mut AppState, code: &str) {
     }
 }
 
+fn close_peer_rtc(peer: PeerRtc) {
+    if let Some(dc) = peer.control_dc {
+        dc.close();
+    }
+    for (_, dc) in peer.data_lanes {
+        dc.close();
+    }
+    for (_, pc) in peer.extra_pcs {
+        pc.close();
+    }
+    peer.pc.close();
+}
+
 fn teardown_room_connections(state: &mut AppState) {
     for (_, ws) in state.tracker_sockets.drain() {
         let _ = ws.close();
     }
     state.open_trackers.clear();
     for (_, pending) in state.pending_offers.drain() {
-        pending.dc.close();
+        pending.control_dc.close();
+        pending.lane0_dc.close();
         pending.pc.close();
     }
     for (_, peer) in state.rtc_peers.drain() {
-        if let Some(dc) = peer.dc {
-            dc.close();
-        }
-        peer.pc.close();
+        close_peer_rtc(peer);
     }
 }
 
@@ -466,6 +496,15 @@ fn create_rtc_config() -> RtcConfiguration {
     cfg
 }
 
+fn create_unordered_lane(pc: &RtcPeerConnection, lane_id: u8) -> RtcDataChannel {
+    let init = RtcDataChannelInit::new();
+    init.set_ordered(false); // Reliable unordered SCTP: 100% delivery, zero HoL blocking
+    let dc = pc.create_data_channel_with_data_channel_dict(&format!("blaze-lane-{lane_id}"), &init);
+    dc.set_binary_type(RtcDataChannelType::Arraybuffer);
+    dc.set_buffered_amount_low_threshold(LOW_WATER_PER_LANE);
+    dc
+}
+
 async fn wait_ice_gathering_complete(pc: &RtcPeerConnection) {
     if pc.ice_gathering_state() == RtcIceGatheringState::Complete {
         return;
@@ -474,20 +513,21 @@ async fn wait_ice_gathering_complete(pc: &RtcPeerConnection) {
         if pc.ice_gathering_state() == RtcIceGatheringState::Complete {
             return;
         }
-        sleep_ms(60).await;
+        sleep_ms(50).await;
     }
 }
 
-/// Generate a batch of Vanilla-ICE WebRTC offers in parallel so joining peers connect in one round-trip.
 async fn create_offer_batch(app: &SharedApp, count: usize) -> Vec<TrackerOfferEntry> {
-    let mut created: Vec<(String, RtcPeerConnection, RtcDataChannel)> = Vec::with_capacity(count);
+    let mut created: Vec<(String, RtcPeerConnection, RtcDataChannel, RtcDataChannel)> =
+        Vec::with_capacity(count);
     for _ in 0..count {
         let cfg = create_rtc_config();
         let Ok(pc) = RtcPeerConnection::new_with_configuration(&cfg) else {
             continue;
         };
-        let dc = pc.create_data_channel("blaze-transfer");
-        dc.set_binary_type(RtcDataChannelType::Arraybuffer);
+        let control_dc = pc.create_data_channel("blaze-control");
+        control_dc.set_binary_type(RtcDataChannelType::Arraybuffer);
+        let lane0_dc = create_unordered_lane(&pc, 0);
 
         let Ok(offer_val) = JsFuture::from(pc.create_offer()).await else {
             pc.close();
@@ -508,17 +548,13 @@ async fn create_offer_batch(app: &SharedApp, count: usize) -> Vec<TrackerOfferEn
             continue;
         }
         let offer_id = random_ascii_id("of", 20);
-        created.push((offer_id, pc, dc));
+        created.push((offer_id, pc, control_dc, lane0_dc));
     }
 
-    // All peer connections gather ICE concurrently while we wait for each one.
     let mut entries = Vec::with_capacity(created.len());
-    for (offer_id, pc, dc) in created {
+    for (offer_id, pc, control_dc, lane0_dc) in created {
         wait_ice_gathering_complete(&pc).await;
-        let full_sdp = pc
-            .local_description()
-            .map(|d| d.sdp())
-            .unwrap_or_default();
+        let full_sdp = pc.local_description().map(|d| d.sdp()).unwrap_or_default();
         if full_sdp.is_empty() {
             pc.close();
             continue;
@@ -530,9 +566,14 @@ async fn create_offer_batch(app: &SharedApp, count: usize) -> Vec<TrackerOfferEn
                 sdp: full_sdp,
             },
         });
-        app.borrow_mut()
-            .pending_offers
-            .insert(offer_id, PendingOffer { pc, dc });
+        app.borrow_mut().pending_offers.insert(
+            offer_id,
+            PendingOffer {
+                pc,
+                control_dc,
+                lane0_dc,
+            },
+        );
     }
     entries
 }
@@ -570,7 +611,6 @@ fn connect_tracker(app: &SharedApp, url: &str, gen: u64) {
     };
     ws.set_binary_type(BinaryType::Arraybuffer);
 
-    // onopen -> generate fresh offers and announce immediately
     {
         let app_c = app.clone();
         let url_c = url.to_string();
@@ -601,7 +641,6 @@ fn connect_tracker(app: &SharedApp, url: &str, gen: u64) {
         onopen.forget();
     }
 
-    // onmessage -> handle incoming WebRTC offers or answers from remote peers
     {
         let app_c = app.clone();
         let ws_c = ws.clone();
@@ -619,7 +658,6 @@ fn connect_tracker(app: &SharedApp, url: &str, gen: u64) {
         onmsg.forget();
     }
 
-    // onclose
     {
         let app_c = app.clone();
         let url_c = url.to_string();
@@ -694,7 +732,6 @@ fn connect_room(app: &SharedApp, raw_room: &str, raw_nick: &str) {
         connect_tracker(app, tracker, gen);
     }
 
-    // Periodic re-announce loop so peers joining later connect seamlessly.
     let app_loop = app.clone();
     spawn_local(async move {
         loop {
@@ -702,12 +739,12 @@ fn connect_room(app: &SharedApp, raw_room: &str, raw_nick: &str) {
             if app_loop.borrow().session_gen != gen {
                 break;
             }
-            // Keep pending offer map bounded so unused offers don't accumulate
             {
                 let mut s = app_loop.borrow_mut();
                 if s.pending_offers.len() > 12 {
                     for (_, pending) in s.pending_offers.drain() {
-                        pending.dc.close();
+                        pending.control_dc.close();
+                        pending.lane0_dc.close();
                         pending.pc.close();
                     }
                 }
@@ -733,12 +770,7 @@ fn connect_room(app: &SharedApp, raw_room: &str, raw_nick: &str) {
     });
 }
 
-fn handle_tracker_message(
-    app: &SharedApp,
-    ws: &WebSocket,
-    gen: u64,
-    inc: TrackerIncoming,
-) {
+fn handle_tracker_message(app: &SharedApp, ws: &WebSocket, gen: u64, inc: TrackerIncoming) {
     let Some(remote_id) = inc.peer_id else {
         return;
     };
@@ -747,7 +779,7 @@ fn handle_tracker_message(
         return;
     }
 
-    // Case 1: Remote peer sent us an SDP Offer -> answer it!
+    // Incoming primary Offer
     if let (Some(offer_id), Some(offer)) = (inc.offer_id.clone(), inc.offer) {
         if app.borrow().rtc_peers.contains_key(&remote_id) {
             return;
@@ -759,13 +791,19 @@ fn handle_tracker_message(
 
         attach_peer_lifecycle(app, &pc, &remote_id, gen);
 
-        // Responder receives DataChannel here
         {
             let app_c = app.clone();
             let rid = remote_id.clone();
             let ondc =
                 Closure::<dyn FnMut(RtcDataChannelEvent)>::new(move |ev: RtcDataChannelEvent| {
-                    wire_data_channel(&app_c, &rid, ev.channel(), gen);
+                    let dc = ev.channel();
+                    let label = dc.label();
+                    if let Some(rest) = label.strip_prefix("blaze-lane-") {
+                        let lane_id = rest.parse::<u8>().unwrap_or(0);
+                        wire_data_lane(&app_c, &rid, lane_id, dc, gen);
+                    } else {
+                        wire_control_channel(&app_c, &rid, dc, gen);
+                    }
                 });
             pc.set_ondatachannel(Some(ondc.as_ref().unchecked_ref()));
             ondc.forget();
@@ -775,7 +813,10 @@ fn handle_tracker_message(
             remote_id.clone(),
             PeerRtc {
                 pc: pc.clone(),
-                dc: None,
+                control_dc: None,
+                extra_pcs: HashMap::new(),
+                data_lanes: HashMap::new(),
+                lanes_initiated: false,
             },
         );
 
@@ -813,10 +854,7 @@ fn handle_tracker_message(
                 return;
             }
             wait_ice_gathering_complete(&pc).await;
-            let full_ans = pc
-                .local_description()
-                .map(|d| d.sdp())
-                .unwrap_or(ans_sdp);
+            let full_ans = pc.local_description().map(|d| d.sdp()).unwrap_or(ans_sdp);
 
             let (info_hash, peer_id) = {
                 let s = app_c.borrow();
@@ -849,14 +887,20 @@ fn handle_tracker_message(
         return;
     }
 
-    // Case 2: Remote peer sent us an SDP Answer for one of our pending offers!
+    // Incoming primary Answer
     if let (Some(offer_id), Some(answer)) = (inc.offer_id, inc.answer) {
         let pending = app.borrow_mut().pending_offers.remove(&offer_id);
-        let Some(PendingOffer { pc, dc }) = pending else {
+        let Some(PendingOffer {
+            pc,
+            control_dc,
+            lane0_dc,
+        }) = pending
+        else {
             return;
         };
         if app.borrow().rtc_peers.contains_key(&remote_id) {
-            dc.close();
+            control_dc.close();
+            lane0_dc.close();
             pc.close();
             return;
         }
@@ -866,10 +910,14 @@ fn handle_tracker_message(
             remote_id.clone(),
             PeerRtc {
                 pc: pc.clone(),
-                dc: Some(dc.clone()),
+                control_dc: Some(control_dc.clone()),
+                extra_pcs: HashMap::new(),
+                data_lanes: HashMap::new(),
+                lanes_initiated: false,
             },
         );
-        wire_data_channel(app, &remote_id, dc, gen);
+        wire_control_channel(app, &remote_id, control_dc, gen);
+        wire_data_lane(app, &remote_id, 0, lane0_dc, gen);
 
         let app_c = app.clone();
         spawn_local(async move {
@@ -920,10 +968,7 @@ fn remove_peer(app: &SharedApp, remote_id: &str, gen: u64) {
             s.selected_target = None;
         }
         if let Some(rtc) = s.rtc_peers.remove(remote_id) {
-            if let Some(dc) = rtc.dc {
-                dc.close();
-            }
-            rtc.pc.close();
+            close_peer_rtc(rtc);
         }
         name
     };
@@ -933,15 +978,228 @@ fn remove_peer(app: &SharedApp, remote_id: &str, gen: u64) {
     }
 }
 
-fn wire_data_channel(app: &SharedApp, remote_id: &str, dc: RtcDataChannel, gen: u64) {
-    dc.set_binary_type(RtcDataChannelType::Arraybuffer);
-    dc.set_buffered_amount_low_threshold(LOW_BUFFERED_AMOUNT);
+fn send_control(app: &SharedApp, remote_id: &str, msg: &P2pControl) -> bool {
+    let dc = app.borrow().rtc_peers.get(remote_id).and_then(|p| {
+        p.control_dc
+            .as_ref()
+            .filter(|dc| dc.ready_state() == RtcDataChannelState::Open)
+            .cloned()
+    });
+    if let Some(dc) = dc {
+        if let Ok(json) = serde_json::to_string(msg) {
+            return dc.send_with_str(&json).is_ok();
+        }
+    }
+    false
+}
 
-    if let Some(peer) = app.borrow_mut().rtc_peers.get_mut(remote_id) {
-        peer.dc = Some(dc.clone());
+fn refresh_peer_lane_count(app: &SharedApp, remote_id: &str) {
+    let changed = {
+        let mut s = app.borrow_mut();
+        let count = s
+            .rtc_peers
+            .get(remote_id)
+            .map(|rtc| {
+                rtc.data_lanes
+                    .values()
+                    .filter(|dc| dc.ready_state() == RtcDataChannelState::Open)
+                    .count()
+            })
+            .unwrap_or(0);
+        if let Some(peer) = s.peers.iter_mut().find(|p| p.id == remote_id) {
+            if peer.lanes != count {
+                peer.lanes = count;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if changed {
+        render(app);
+    }
+}
+
+/// Spawn 5 extra parallel RTCPeerConnections (independent DTLS+SCTP engines) negotiated over control_dc.
+fn initiate_extra_lanes(app: &SharedApp, remote_id: &str, gen: u64) {
+    let should_start = {
+        let mut s = app.borrow_mut();
+        if s.session_gen != gen || s.my_peer_id >= remote_id.to_string() {
+            false
+        } else if let Some(rtc) = s.rtc_peers.get_mut(remote_id) {
+            if rtc.lanes_initiated {
+                false
+            } else {
+                rtc.lanes_initiated = true;
+                true
+            }
+        } else {
+            false
+        }
+    };
+    if !should_start {
+        return;
     }
 
-    // onopen -> announce our Hello profile immediately over the P2P DataChannel
+    for lane_id in 1..=EXTRA_LANES {
+        let app_c = app.clone();
+        let rid = remote_id.to_string();
+        spawn_local(async move {
+            let cfg = create_rtc_config();
+            let Ok(pc) = RtcPeerConnection::new_with_configuration(&cfg) else {
+                return;
+            };
+            let dc = create_unordered_lane(&pc, lane_id);
+
+            {
+                let mut s = app_c.borrow_mut();
+                if s.session_gen != gen {
+                    dc.close();
+                    pc.close();
+                    return;
+                }
+                let Some(rtc) = s.rtc_peers.get_mut(&rid) else {
+                    dc.close();
+                    pc.close();
+                    return;
+                };
+                rtc.extra_pcs.insert(lane_id, pc.clone());
+            }
+
+            wire_data_lane(&app_c, &rid, lane_id, dc, gen);
+
+            let Ok(offer_val) = JsFuture::from(pc.create_offer()).await else {
+                return;
+            };
+            let sdp = Reflect::get(&offer_val, &"sdp".into())
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
+            if sdp.is_empty() {
+                return;
+            }
+            let init = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
+            init.set_sdp(&sdp);
+            if JsFuture::from(pc.set_local_description(&init)).await.is_err() {
+                return;
+            }
+            wait_ice_gathering_complete(&pc).await;
+            let full_sdp = pc.local_description().map(|d| d.sdp()).unwrap_or(sdp);
+            if app_c.borrow().session_gen != gen {
+                return;
+            }
+            send_control(
+                &app_c,
+                &rid,
+                &P2pControl::LaneOffer {
+                    lane_id,
+                    sdp: full_sdp,
+                },
+            );
+        });
+    }
+}
+
+fn handle_lane_offer(app: &SharedApp, remote_id: String, lane_id: u8, sdp: String, gen: u64) {
+    let app_c = app.clone();
+    spawn_local(async move {
+        let cfg = create_rtc_config();
+        let Ok(pc) = RtcPeerConnection::new_with_configuration(&cfg) else {
+            return;
+        };
+
+        {
+            let app_dc = app_c.clone();
+            let rid_dc = remote_id.clone();
+            let ondc =
+                Closure::<dyn FnMut(RtcDataChannelEvent)>::new(move |ev: RtcDataChannelEvent| {
+                    wire_data_lane(&app_dc, &rid_dc, lane_id, ev.channel(), gen);
+                });
+            pc.set_ondatachannel(Some(ondc.as_ref().unchecked_ref()));
+            ondc.forget();
+        }
+
+        {
+            let mut s = app_c.borrow_mut();
+            if s.session_gen != gen {
+                pc.close();
+                return;
+            }
+            let Some(rtc) = s.rtc_peers.get_mut(&remote_id) else {
+                pc.close();
+                return;
+            };
+            rtc.extra_pcs.insert(lane_id, pc.clone());
+        }
+
+        let remote_desc = RtcSessionDescriptionInit::new(RtcSdpType::Offer);
+        remote_desc.set_sdp(&sdp);
+        if JsFuture::from(pc.set_remote_description(&remote_desc))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let Ok(ans_val) = JsFuture::from(pc.create_answer()).await else {
+            return;
+        };
+        let ans_sdp = Reflect::get(&ans_val, &"sdp".into())
+            .ok()
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
+        if ans_sdp.is_empty() {
+            return;
+        }
+        let local_desc = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
+        local_desc.set_sdp(&ans_sdp);
+        if JsFuture::from(pc.set_local_description(&local_desc))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        wait_ice_gathering_complete(&pc).await;
+        let full_ans = pc.local_description().map(|d| d.sdp()).unwrap_or(ans_sdp);
+        if app_c.borrow().session_gen != gen {
+            return;
+        }
+        send_control(
+            &app_c,
+            &remote_id,
+            &P2pControl::LaneAnswer {
+                lane_id,
+                sdp: full_ans,
+            },
+        );
+    });
+}
+
+fn handle_lane_answer(app: &SharedApp, remote_id: String, lane_id: u8, sdp: String) {
+    let pc_opt = app
+        .borrow()
+        .rtc_peers
+        .get(&remote_id)
+        .and_then(|rtc| rtc.extra_pcs.get(&lane_id).cloned());
+    if let Some(pc) = pc_opt {
+        spawn_local(async move {
+            let remote_desc = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
+            remote_desc.set_sdp(&sdp);
+            let _ = JsFuture::from(pc.set_remote_description(&remote_desc)).await;
+        });
+    }
+}
+
+fn wire_control_channel(app: &SharedApp, remote_id: &str, dc: RtcDataChannel, gen: u64) {
+    dc.set_binary_type(RtcDataChannelType::Arraybuffer);
+    dc.set_buffered_amount_low_threshold(LOW_WATER_PER_LANE);
+
+    if let Some(peer) = app.borrow_mut().rtc_peers.get_mut(remote_id) {
+        peer.control_dc = Some(dc.clone());
+    }
+
+    // onopen -> send Hello
     {
         let app_c = app.clone();
         let dc_c = dc.clone();
@@ -965,7 +1223,7 @@ fn wire_data_channel(app: &SharedApp, remote_id: &str, dc: RtcDataChannel, gen: 
         onopen.forget();
     }
 
-    // onclose
+    // onclose -> disconnect peer
     {
         let app_c = app.clone();
         let rid = remote_id.to_string();
@@ -976,7 +1234,7 @@ fn wire_data_channel(app: &SharedApp, remote_id: &str, dc: RtcDataChannel, gen: 
         onclose.forget();
     }
 
-    // onmessage (JSON control frames + binary file chunks)
+    // onmessage
     {
         let app_c = app.clone();
         let rid = remote_id.to_string();
@@ -995,15 +1253,27 @@ fn wire_data_channel(app: &SharedApp, remote_id: &str, dc: RtcDataChannel, gen: 
                         } => {
                             let is_new = {
                                 let mut s = app_c.borrow_mut();
+                                let lane_count = s
+                                    .rtc_peers
+                                    .get(&rid)
+                                    .map(|r| {
+                                        r.data_lanes
+                                            .values()
+                                            .filter(|d| d.ready_state() == RtcDataChannelState::Open)
+                                            .count()
+                                    })
+                                    .unwrap_or(0);
                                 if let Some(existing) = s.peers.iter_mut().find(|p| p.id == rid) {
                                     existing.name = name.clone();
                                     existing.device = device;
+                                    existing.lanes = lane_count;
                                     false
                                 } else {
                                     s.peers.push(PeerInfo {
                                         id: rid.clone(),
                                         name: name.clone(),
                                         device,
+                                        lanes: lane_count,
                                     });
                                     true
                                 }
@@ -1012,13 +1282,20 @@ fn wire_data_channel(app: &SharedApp, remote_id: &str, dc: RtcDataChannel, gen: 
                                 show_toast(&format!("{name} connected via Direct P2P"), false);
                             }
                             render(&app_c);
+                            initiate_extra_lanes(&app_c, &rid, gen);
+                        }
+                        P2pControl::LaneOffer { lane_id, sdp } => {
+                            handle_lane_offer(&app_c, rid.clone(), lane_id, sdp, gen);
+                        }
+                        P2pControl::LaneAnswer { lane_id, sdp } => {
+                            handle_lane_answer(&app_c, rid.clone(), lane_id, sdp);
                         }
                         P2pControl::Offer { offer } => {
                             let sender_name = peer_display_name(&app_c, &rid);
                             start_incoming_transfer(&app_c, sender_name, offer);
                         }
                         P2pControl::Complete { transfer_id } => {
-                            finish_incoming_transfer(&app_c, &transfer_id);
+                            mark_incoming_sender_done(&app_c, &transfer_id);
                         }
                         P2pControl::Cancel { transfer_id } => {
                             cancel_incoming_transfer(&app_c, &transfer_id);
@@ -1030,38 +1307,115 @@ fn wire_data_channel(app: &SharedApp, remote_id: &str, dc: RtcDataChannel, gen: 
                     }
                 }
             } else if let Ok(ab) = data.dyn_into::<js_sys::ArrayBuffer>() {
-                let total_len = ab.byte_length();
-                if total_len >= 6 {
-                    let hdr_len = total_len.min(64);
-                    let mut hdr = [0u8; 64];
-                    Uint8Array::new_with_byte_offset_and_length(&ab, 0, hdr_len)
-                        .copy_to(&mut hdr[..hdr_len as usize]);
-                    let id_len = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
-                    let payload_offset = 2 + id_len + 4;
-                    if payload_offset <= hdr_len as usize && payload_offset <= total_len as usize {
-                        if let Ok(tid) = std::str::from_utf8(&hdr[2..2 + id_len]) {
-                            let seq_start = 2 + id_len;
-                            let seq = u32::from_be_bytes([
-                                hdr[seq_start],
-                                hdr[seq_start + 1],
-                                hdr[seq_start + 2],
-                                hdr[seq_start + 3],
-                            ]);
-                            let payload_len = total_len - (payload_offset as u32);
-                            let view = Uint8Array::new_with_byte_offset_and_length(
-                                &ab,
-                                payload_offset as u32,
-                                payload_len,
-                            );
-                            handle_incoming_chunk(&app_c, tid, seq, view);
-                        }
-                    }
-                }
+                handle_binary_frame(&app_c, ab);
             }
         });
         dc.set_onmessage(Some(onmsg.as_ref().unchecked_ref()));
         onmsg.forget();
     }
+}
+
+fn wire_data_lane(app: &SharedApp, remote_id: &str, lane_id: u8, dc: RtcDataChannel, gen: u64) {
+    dc.set_binary_type(RtcDataChannelType::Arraybuffer);
+    dc.set_buffered_amount_low_threshold(LOW_WATER_PER_LANE);
+
+    if let Some(peer) = app.borrow_mut().rtc_peers.get_mut(remote_id) {
+        peer.data_lanes.insert(lane_id, dc.clone());
+    }
+
+    // onopen -> refresh peer badge (e.g. 6x P2P)
+    {
+        let app_c = app.clone();
+        let rid = remote_id.to_string();
+        let onopen = Closure::<dyn FnMut()>::new(move || {
+            if app_c.borrow().session_gen != gen {
+                return;
+            }
+            refresh_peer_lane_count(&app_c, &rid);
+        });
+        dc.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+        onopen.forget();
+    }
+
+    // onclose -> remove only this lane
+    {
+        let app_c = app.clone();
+        let rid = remote_id.to_string();
+        let onclose = Closure::<dyn FnMut()>::new(move || {
+            if app_c.borrow().session_gen != gen {
+                return;
+            }
+            if let Some(peer) = app_c.borrow_mut().rtc_peers.get_mut(&rid) {
+                peer.data_lanes.remove(&lane_id);
+            }
+            refresh_peer_lane_count(&app_c, &rid);
+        });
+        dc.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+        onclose.forget();
+    }
+
+    // onmessage -> zero-copy binary chunk handler
+    {
+        let app_c = app.clone();
+        let onmsg = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
+            if app_c.borrow().session_gen != gen {
+                return;
+            }
+            if let Ok(ab) = ev.data().dyn_into::<js_sys::ArrayBuffer>() {
+                handle_binary_frame(&app_c, ab);
+            }
+        });
+        dc.set_onmessage(Some(onmsg.as_ref().unchecked_ref()));
+        onmsg.forget();
+    }
+
+    if dc.ready_state() == RtcDataChannelState::Open {
+        refresh_peer_lane_count(app, remote_id);
+    }
+}
+
+/// Binary frame v2: `[u8 flags][u16 id_len][id utf8][u32 seq][payload]`
+fn handle_binary_frame(app: &SharedApp, ab: js_sys::ArrayBuffer) {
+    let total_len = ab.byte_length();
+    if total_len < 7 {
+        return;
+    }
+    let hdr_len = total_len.min(64);
+    let mut hdr = [0u8; 64];
+    Uint8Array::new_with_byte_offset_and_length(&ab, 0, hdr_len)
+        .copy_to(&mut hdr[..hdr_len as usize]);
+
+    let flags = hdr[0];
+    let id_len = u16::from_be_bytes([hdr[1], hdr[2]]) as usize;
+    let payload_offset = 3 + id_len + 4;
+    if payload_offset > hdr_len as usize || payload_offset > total_len as usize {
+        return;
+    }
+    let Ok(tid) = std::str::from_utf8(&hdr[3..3 + id_len]) else {
+        return;
+    };
+    let seq_start = 3 + id_len;
+    let seq = u32::from_be_bytes([
+        hdr[seq_start],
+        hdr[seq_start + 1],
+        hdr[seq_start + 2],
+        hdr[seq_start + 3],
+    ]);
+    let payload_len = total_len - (payload_offset as u32);
+
+    let view = if flags == FLAG_LZ4 {
+        let comp = Uint8Array::new_with_byte_offset_and_length(&ab, payload_offset as u32, payload_len)
+            .to_vec();
+        match lz4_flex::decompress_size_prepended(&comp) {
+            Ok(raw) => Uint8Array::from(raw.as_slice()),
+            Err(_) => return,
+        }
+    } else {
+        // Zero-copy JS Uint8Array subview straight into the ArrayBuffer!
+        Uint8Array::new_with_byte_offset_and_length(&ab, payload_offset as u32, payload_len)
+    };
+
+    handle_incoming_chunk(app, tid, seq, view);
 }
 
 fn peer_display_name(app: &SharedApp, rid: &str) -> String {
@@ -1097,18 +1451,20 @@ fn add_incoming_snippet(app: &SharedApp, id: String, from_name: String, text: St
 fn start_incoming_transfer(app: &SharedApp, from_name: String, offer: FileOffer) {
     let tid = offer.transfer_id.clone();
     let total = offer.total_chunks as usize;
+    let started = now_ms();
     {
         let mut s = app.borrow_mut();
         if s.incoming.contains_key(&tid) {
             return;
         }
-        let started = now_ms();
         s.incoming.insert(
             tid.clone(),
             IncomingBuffer {
                 offer: offer.clone(),
                 chunks: vec![None; total],
+                received_chunks: 0,
                 received_bytes: 0,
+                sender_done: false,
                 started_ms: started,
                 last_ui_ms: started,
             },
@@ -1132,7 +1488,7 @@ fn start_incoming_transfer(app: &SharedApp, from_name: String, offer: FileOffer)
 }
 
 fn handle_incoming_chunk(app: &SharedApp, transfer_id: &str, seq: u32, payload: Uint8Array) {
-    let updated_view = {
+    let (updated_view, ready_to_finish) = {
         let mut s = app.borrow_mut();
         let Some(buf) = s.incoming.get_mut(transfer_id) else {
             return;
@@ -1141,34 +1497,57 @@ fn handle_incoming_chunk(app: &SharedApp, transfer_id: &str, seq: u32, payload: 
         let len = payload.byte_length() as u64;
         if idx < buf.chunks.len() {
             if buf.chunks[idx].is_none() {
+                buf.received_chunks += 1;
                 buf.received_bytes += len;
             }
             buf.chunks[idx] = Some(payload);
         } else {
             buf.chunks.push(Some(payload));
+            buf.received_chunks += 1;
             buf.received_bytes += len;
         }
+
+        let all_chunks = buf.received_chunks >= buf.offer.total_chunks;
         let now = now_ms();
         let received = buf.received_bytes;
-        let done = received >= buf.offer.size;
-        if now - buf.last_ui_ms < 75.0 && !done {
-            return;
-        }
-        buf.last_ui_ms = now;
-        let elapsed_s = ((now - buf.started_ms) / 1000.0).max(0.05);
-        let speed = received as f64 / elapsed_s;
 
-        if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
-            tr.transferred = received.min(tr.size);
-            tr.speed_bps = speed;
-            Some(tr.clone())
+        let view = if all_chunks || now - buf.last_ui_ms >= 75.0 {
+            buf.last_ui_ms = now;
+            let elapsed_s = ((now - buf.started_ms) / 1000.0).max(0.05);
+            let speed = received as f64 / elapsed_s;
+            if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
+                tr.transferred = received.min(tr.size);
+                tr.speed_bps = speed;
+                Some(tr.clone())
+            } else {
+                None
+            }
         } else {
             None
-        }
+        };
+
+        (view, all_chunks)
     };
 
-    if let Some(view) = updated_view {
+    if ready_to_finish {
+        finish_incoming_transfer(app, transfer_id);
+    } else if let Some(view) = updated_view {
         update_transfer_dom(&view);
+    }
+}
+
+fn mark_incoming_sender_done(app: &SharedApp, transfer_id: &str) {
+    let should_finish = {
+        let mut s = app.borrow_mut();
+        if let Some(buf) = s.incoming.get_mut(transfer_id) {
+            buf.sender_done = true;
+            buf.offer.total_chunks == 0 || buf.received_chunks >= buf.offer.total_chunks
+        } else {
+            false
+        }
+    };
+    if should_finish {
+        finish_incoming_transfer(app, transfer_id);
     }
 }
 
@@ -1236,13 +1615,27 @@ fn cancel_incoming_transfer(app: &SharedApp, transfer_id: &str) {
     render(app);
 }
 
-fn open_dc_for_peer(app: &SharedApp, peer_id: &str) -> Option<RtcDataChannel> {
+fn collect_open_lanes(app: &SharedApp, peer_id: &str) -> Vec<RtcDataChannel> {
     let s = app.borrow();
-    s.rtc_peers.get(peer_id).and_then(|p| {
-        p.dc.as_ref()
-            .filter(|dc| dc.ready_state() == RtcDataChannelState::Open)
-            .cloned()
-    })
+    let Some(rtc) = s.rtc_peers.get(peer_id) else {
+        return Vec::new();
+    };
+    let mut lanes: Vec<(u8, RtcDataChannel)> = rtc
+        .data_lanes
+        .iter()
+        .filter(|(_, dc)| dc.ready_state() == RtcDataChannelState::Open)
+        .map(|(id, dc)| (*id, dc.clone()))
+        .collect();
+    lanes.sort_by_key(|(id, _)| *id);
+    if !lanes.is_empty() {
+        return lanes.into_iter().map(|(_, dc)| dc).collect();
+    }
+    rtc.control_dc
+        .as_ref()
+        .filter(|dc| dc.ready_state() == RtcDataChannelState::Open)
+        .cloned()
+        .into_iter()
+        .collect()
 }
 
 fn send_files(app: &SharedApp, files: Vec<File>) {
@@ -1279,9 +1672,8 @@ fn send_files(app: &SharedApp, files: Vec<File>) {
     }
 }
 
-/// Event-driven WebRTC DataChannel backpressure wait using `onbufferedamountlow`.
-async fn wait_for_buffer_drain(dc: &RtcDataChannel) {
-    if dc.buffered_amount() <= MAX_BUFFERED_AMOUNT
+async fn wait_for_lane_drain(dc: &RtcDataChannel) {
+    if dc.buffered_amount() <= HIGH_WATER_PER_LANE
         || dc.ready_state() != RtcDataChannelState::Open
     {
         return;
@@ -1296,23 +1688,35 @@ async fn wait_for_buffer_drain(dc: &RtcDataChannel) {
         });
         dc_c.set_onbufferedamountlow(Some(cb.as_ref().unchecked_ref()));
         cb.forget();
-        // Safety timeout in case threshold was crossed before listener attached
-        let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 40);
+        if dc_c.buffered_amount() <= LOW_WATER_PER_LANE {
+            dc_c.set_onbufferedamountlow(None);
+            let _ = resolve.call0(&JsValue::NULL);
+            return;
+        }
+        let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 35);
     });
     let _ = JsFuture::from(promise).await;
     dc.set_onbufferedamountlow(None);
 }
 
+struct SlabShared {
+    next_idx: usize,
+    total_in_slab: usize,
+    base_seq: u32,
+    sent_bytes: u64,
+    cancelled: bool,
+    failed: bool,
+    last_ui_ms: f64,
+}
+
 fn start_outgoing_file(app: SharedApp, file: File, peer: PeerInfo) {
-    let Some(dc) = open_dc_for_peer(&app, &peer.id) else {
+    if collect_open_lanes(&app, &peer.id).is_empty() {
         show_toast(
             &format!("Direct P2P link to {} is not open yet.", peer.name),
             true,
         );
         return;
-    };
-
-    dc.set_buffered_amount_low_threshold(LOW_BUFFERED_AMOUNT);
+    }
 
     let size = file.size().max(0.0) as u64;
     let total_chunks = if size == 0 {
@@ -1356,106 +1760,236 @@ fn start_outgoing_file(app: SharedApp, file: File, peer: PeerInfo) {
 
     spawn_local(async move {
         let started_ms = now_ms();
-
-        if let Ok(json) = serde_json::to_string(&P2pControl::Offer { offer }) {
-            if dc.send_with_str(&json).is_err() {
-                show_toast("Failed to send file offer over WebRTC.", true);
-                return;
-            }
+        if !send_control(&app, &peer.id, &P2pControl::Offer { offer }) {
+            show_toast("Failed to send file offer over WebRTC.", true);
+            return;
         }
 
-        // Reuse one frame buffer across the whole file: [u16 id_len][id][u32 seq][payload]
-        let id_bytes = transfer_id.as_bytes();
+        let id_bytes = transfer_id.as_bytes().to_vec();
         let id_len = id_bytes.len().min(u16::MAX as usize);
-        let header_len = 2 + id_len + 4;
-        let mut frame = vec![0u8; header_len + CHUNK_SIZE as usize];
-        frame[0..2].copy_from_slice(&(id_len as u16).to_be_bytes());
-        frame[2..2 + id_len].copy_from_slice(&id_bytes[..id_len]);
+        let header_len = 3 + id_len + 4;
+
+        // Adaptive LZ4 decision: skip for already-compressed formats, probe first chunk otherwise
+        let mut use_lz4: Option<bool> = if is_already_compressed(&name) {
+            Some(false)
+        } else {
+            None
+        };
 
         let mut offset: u64 = 0;
-        let mut seq: u32 = 0;
+        let mut base_seq: u32 = 0;
+        let mut total_sent: u64 = 0;
         let mut last_ui_ms = started_ms;
 
-        while offset < size {
-            let block_end = (offset + READ_BLOCK_SIZE).min(size);
-            let Ok(slice) = file.slice_with_f64_and_f64(offset as f64, block_end as f64) else {
+        // Kick off first 8 MB slab read immediately
+        let mut next_slab_promise = if offset < size {
+            let end = (offset + READ_BLOCK_SIZE).min(size);
+            file.slice_with_f64_and_f64(offset as f64, end as f64)
+                .ok()
+                .map(|b| (end, b.array_buffer()))
+        } else {
+            None
+        };
+
+        while let Some((slab_end, ab_promise)) = next_slab_promise.take() {
+            let Ok(ab) = JsFuture::from(ab_promise).await else {
                 break;
             };
-            let Ok(ab) = JsFuture::from(slice.array_buffer()).await else {
-                break;
-            };
-            let block_u8 = Uint8Array::new(&ab);
-            let block_len = block_u8.byte_length() as usize;
-            let mut block_pos: usize = 0;
+            let slab_u8 = Uint8Array::new(&ab);
+            let slab_len = slab_u8.byte_length() as usize;
 
-            while block_pos < block_len {
-                if app.borrow().cancelled_outgoing.contains(&transfer_id) {
-                    if let Ok(json) = serde_json::to_string(&P2pControl::Cancel {
-                        transfer_id: transfer_id.clone(),
-                    }) {
-                        let _ = dc.send_with_str(&json);
-                    }
-                    {
-                        let mut s = app.borrow_mut();
-                        s.cancelled_outgoing.remove(&transfer_id);
-                        if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
-                            tr.status = TransferStatus::Cancelled;
-                        }
-                    }
-                    render(&app);
-                    return;
-                }
-
-                if dc.buffered_amount() > MAX_BUFFERED_AMOUNT {
-                    wait_for_buffer_drain(&dc).await;
-                    if dc.ready_state() != RtcDataChannelState::Open {
-                        show_toast("Direct P2P channel closed during transfer.", true);
-                        return;
-                    }
-                }
-
-                let chunk_len = (block_len - block_pos).min(CHUNK_SIZE as usize);
-                frame[2 + id_len..header_len].copy_from_slice(&seq.to_be_bytes());
-                block_u8
-                    .subarray(block_pos as u32, (block_pos + chunk_len) as u32)
-                    .copy_to(&mut frame[header_len..header_len + chunk_len]);
-
-                if dc.send_with_u8_array(&frame[..header_len + chunk_len]).is_err() {
-                    show_toast("Direct P2P channel closed during transfer.", true);
-                    return;
-                }
-
-                block_pos += chunk_len;
-                offset += chunk_len as u64;
-                seq += 1;
-
-                let now = now_ms();
-                if now - last_ui_ms >= 75.0 || offset >= size {
-                    last_ui_ms = now;
-                    let elapsed_s = ((now - started_ms) / 1000.0).max(0.05);
-                    let speed = offset as f64 / elapsed_s;
-                    let view_opt = {
-                        let mut s = app.borrow_mut();
-                        if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
-                            tr.transferred = offset;
-                            tr.speed_bps = speed;
-                            Some(tr.clone())
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(v) = view_opt {
-                        update_transfer_dom(&v);
-                    }
-                }
+            // Double-buffer: immediately start prefetching the NEXT 8 MB slab while pumping this one!
+            if slab_end < size {
+                let next_end = (slab_end + READ_BLOCK_SIZE).min(size);
+                next_slab_promise = file
+                    .slice_with_f64_and_f64(slab_end as f64, next_end as f64)
+                    .ok()
+                    .map(|b| (next_end, b.array_buffer()));
             }
+
+            // Probe chunk 0 for compressibility once
+            if use_lz4.is_none() && slab_len > 0 {
+                let probe_len = slab_len.min(CHUNK_SIZE as usize);
+                let sample = slab_u8.subarray(0, probe_len as u32).to_vec();
+                let comp = lz4_flex::compress_prepend_size(&sample);
+                use_lz4 = Some(comp.len() * 100 < sample.len() * 90);
+            }
+            let lz4_enabled = use_lz4.unwrap_or(false);
+
+            let lanes = collect_open_lanes(&app, &peer.id);
+            if lanes.is_empty() {
+                show_toast("All WebRTC lanes closed during transfer.", true);
+                return;
+            }
+
+            let chunks_in_slab = (slab_len + CHUNK_SIZE as usize - 1) / CHUNK_SIZE as usize;
+            let shared = Rc::new(RefCell::new(SlabShared {
+                next_idx: 0,
+                total_in_slab: chunks_in_slab,
+                base_seq,
+                sent_bytes: total_sent,
+                cancelled: false,
+                failed: false,
+                last_ui_ms,
+            }));
+
+            // Spawn one concurrent worker per open WebRTC PeerConnection lane!
+            let promises = Array::new();
+            for dc in lanes {
+                dc.set_buffered_amount_low_threshold(LOW_WATER_PER_LANE);
+                let app_w = app.clone();
+                let tid_w = transfer_id.clone();
+                let id_bytes_w = id_bytes.clone();
+                let slab_w = slab_u8.clone();
+                let shared_w = shared.clone();
+
+                let p = future_to_promise(async move {
+                    // Reusable JS-side zero-copy frame buffer for this lane
+                    let js_frame = Uint8Array::new_with_length((header_len + CHUNK_SIZE as usize) as u32);
+                    let mut hdr = vec![0u8; header_len];
+                    hdr[1..3].copy_from_slice(&(id_len as u16).to_be_bytes());
+                    hdr[3..3 + id_len].copy_from_slice(&id_bytes_w[..id_len]);
+
+                    loop {
+                        if app_w.borrow().cancelled_outgoing.contains(&tid_w) {
+                            shared_w.borrow_mut().cancelled = true;
+                            break;
+                        }
+                        let (idx, seq) = {
+                            let mut st = shared_w.borrow_mut();
+                            if st.cancelled || st.failed || st.next_idx >= st.total_in_slab {
+                                break;
+                            }
+                            let i = st.next_idx;
+                            st.next_idx += 1;
+                            (i, st.base_seq + i as u32)
+                        };
+
+                        if dc.buffered_amount() > HIGH_WATER_PER_LANE {
+                            wait_for_lane_drain(&dc).await;
+                            if dc.ready_state() != RtcDataChannelState::Open {
+                                shared_w.borrow_mut().failed = true;
+                                break;
+                            }
+                        }
+
+                        let start = idx * CHUNK_SIZE as usize;
+                        let end = (start + CHUNK_SIZE as usize).min(slab_len);
+                        let chunk_len = end - start;
+                        let sub = slab_w.subarray(start as u32, end as u32);
+
+                        hdr[3 + id_len..header_len].copy_from_slice(&seq.to_be_bytes());
+
+                        let send_res = if lz4_enabled {
+                            let raw = sub.to_vec();
+                            let comp = lz4_flex::compress_prepend_size(&raw);
+                            if comp.len() < raw.len() {
+                                hdr[0] = FLAG_LZ4;
+                                let mut out = Vec::with_capacity(header_len + comp.len());
+                                out.extend_from_slice(&hdr);
+                                out.extend_from_slice(&comp);
+                                dc.send_with_u8_array(&out)
+                            } else {
+                                hdr[0] = FLAG_RAW;
+                                js_frame.set(&Uint8Array::from(hdr.as_slice()), 0);
+                                js_frame.set(&sub, header_len as u32);
+                                let frame_view =
+                                    js_frame.subarray(0, (header_len + chunk_len) as u32);
+                                dc.send_with_array_buffer_view(&frame_view)
+                            }
+                        } else {
+                            // Pure zero-copy JS-side framing: zero bytes of payload enter WASM memory!
+                            hdr[0] = FLAG_RAW;
+                            js_frame.set(&Uint8Array::from(hdr.as_slice()), 0);
+                            js_frame.set(&sub, header_len as u32);
+                            let frame_view = js_frame.subarray(0, (header_len + chunk_len) as u32);
+                            dc.send_with_array_buffer_view(&frame_view)
+                        };
+
+                        if send_res.is_err() {
+                            shared_w.borrow_mut().failed = true;
+                            break;
+                        }
+
+                        let ui_update = {
+                            let mut st = shared_w.borrow_mut();
+                            st.sent_bytes += chunk_len as u64;
+                            let now = now_ms();
+                            if now - st.last_ui_ms >= 75.0 || st.sent_bytes >= size {
+                                st.last_ui_ms = now;
+                                Some((st.sent_bytes, now))
+                            } else {
+                                None
+                            }
+                        };
+
+                        if let Some((sent_now, now)) = ui_update {
+                            let elapsed_s = ((now - started_ms) / 1000.0).max(0.05);
+                            let speed = sent_now as f64 / elapsed_s;
+                            let view_opt = {
+                                let mut s = app_w.borrow_mut();
+                                if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == tid_w) {
+                                    tr.transferred = sent_now.min(tr.size);
+                                    tr.speed_bps = speed;
+                                    Some(tr.clone())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(v) = view_opt {
+                                update_transfer_dom(&v);
+                            }
+                        }
+                    }
+                    Ok(JsValue::UNDEFINED)
+                });
+                promises.push(&p);
+            }
+
+            let _ = JsFuture::from(Promise::all(&promises)).await;
+
+            let (cancelled, failed, new_sent, new_ui_ms) = {
+                let st = shared.borrow();
+                (st.cancelled, st.failed, st.sent_bytes, st.last_ui_ms)
+            };
+            total_sent = new_sent;
+            last_ui_ms = new_ui_ms;
+
+            if cancelled {
+                send_control(
+                    &app,
+                    &peer.id,
+                    &P2pControl::Cancel {
+                        transfer_id: transfer_id.clone(),
+                    },
+                );
+                {
+                    let mut s = app.borrow_mut();
+                    s.cancelled_outgoing.remove(&transfer_id);
+                    if let Some(tr) = s.transfers.iter_mut().find(|t| t.id == transfer_id) {
+                        tr.status = TransferStatus::Cancelled;
+                    }
+                }
+                render(&app);
+                return;
+            }
+            if failed {
+                show_toast("Direct P2P lane closed during transfer.", true);
+                return;
+            }
+
+            offset = slab_end;
+            base_seq += chunks_in_slab as u32;
         }
 
-        if let Ok(json) = serde_json::to_string(&P2pControl::Complete {
-            transfer_id: transfer_id.clone(),
-        }) {
-            let _ = dc.send_with_str(&json);
-        }
+        let _ = offset;
+        send_control(
+            &app,
+            &peer.id,
+            &P2pControl::Complete {
+                transfer_id: transfer_id.clone(),
+            },
+        );
 
         {
             let mut s = app.borrow_mut();
@@ -1492,15 +2026,15 @@ fn send_text_share(app: &SharedApp, text: String) {
 
     let mut sent = 0usize;
     for pid in &targets {
-        if let Some(dc) = open_dc_for_peer(app, pid) {
-            if let Ok(json) = serde_json::to_string(&P2pControl::Text {
+        if send_control(
+            app,
+            pid,
+            &P2pControl::Text {
                 id: id.clone(),
                 text: trimmed.clone(),
-            }) {
-                if dc.send_with_str(&json).is_ok() {
-                    sent += 1;
-                }
-            }
+            },
+        ) {
+            sent += 1;
         }
     }
 
@@ -1537,7 +2071,6 @@ fn bind_root_events(app: SharedApp) {
         return;
     };
 
-    // Click delegation
     {
         let app_c = app.clone();
         let onclick = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
@@ -1697,7 +2230,6 @@ fn bind_root_events(app: SharedApp) {
         onclick.forget();
     }
 
-    // Submit delegation
     {
         let app_c = app.clone();
         let onsubmit = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
@@ -1735,7 +2267,6 @@ fn bind_root_events(app: SharedApp) {
         onsubmit.forget();
     }
 
-    // Input sync
     {
         let app_c = app.clone();
         let oninput = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
@@ -1761,7 +2292,6 @@ fn bind_root_events(app: SharedApp) {
         oninput.forget();
     }
 
-    // File picker change delegation
     {
         let app_c = app.clone();
         let onchange = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
@@ -1789,7 +2319,6 @@ fn bind_root_events(app: SharedApp) {
         onchange.forget();
     }
 
-    // Drag & drop
     {
         let app_c = app.clone();
         let ondragover = Closure::<dyn FnMut(DragEvent)>::new(move |ev: DragEvent| {
